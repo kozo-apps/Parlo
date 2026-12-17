@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Top opposing speech bubble (Local speaker) -->
+    <path
+        android:fillColor="#7CE0C3"
+        android:pathData="M30,28 h42 a8,8 0 0 1 8,8 v14 a8,8 0 0 1 -8,8 h-26 l-10,8 v-8 h-6 a8,8 0 0 1 -8,-8 v-14 a8,8 0 0 1 8,-8 z" />
+    <!-- Bottom speech bubble (User speaker) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,52 h42 a8,8 0 0 1 8,8 v14 a8,8 0 0 1 -8,8 h-6 v8 l-10,-8 h-26 a8,8 0 0 1 -8,-8 v-14 a8,8 0 0 1 8,-8 z" />
+    <!-- Sound wave bars inside user bubble -->
+    <path
+        android:fillColor="#0F4C5C"
+        android:pathData="M48,62 h4 v10 h-4 z M55,58 h4 v18 h-4 z M62,61 h4 v12 h-4 z M69,63 h4 v8 h-4 z" />
+</vector>

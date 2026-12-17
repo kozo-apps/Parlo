@@ -1,0 +1,25 @@
+# Gradle
+.gradle/
+build/
+**/build/
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+
+# APK / AAB build outputs (keep out of git unless explicitly added)
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Logs & temporary files
+*.log
+*.tmp
+hs_err_pid*
