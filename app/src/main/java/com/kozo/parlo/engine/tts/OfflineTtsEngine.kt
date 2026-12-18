@@ -166,7 +166,7 @@ class SherpaOfflineTtsEngine(
         loadedTts = null
         loadedLanguage = null
 
-        val ttsDir = packManager.artifactDirectory(spec.ttsArtifact)
+        val ttsDir = packManager.artifactDirectory(spec.ttsArtifacts.first())
         if (!ttsDir.exists()) {
             throw IllegalStateException(
                 "Offline voice for ${spec.language.englishName} is not downloaded. Open Language Manager to install it.",

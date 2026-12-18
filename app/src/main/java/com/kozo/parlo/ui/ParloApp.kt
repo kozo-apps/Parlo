@@ -75,6 +75,26 @@ fun ParloApp(container: AppContainer) {
         hasMicPermission = granted
     }
 
+    var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        // Foreground service runs regardless; granting shows live notification progress.
+    }
+
+    val requestNotificationIfNeeded: () -> Unit = {
+        if (!askedNotificationPermission &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            askedNotificationPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     val talkViewModel: TalkViewModel = viewModel(
         factory = simpleFactory {
             TalkViewModel(
@@ -115,8 +135,14 @@ fun ParloApp(container: AppContainer) {
         LanguageManagerScreen(
             uiState = managerState,
             onBack = { showLanguageManager = false },
-            onDownload = languageManagerViewModel::download,
-            onRetry = languageManagerViewModel::retry,
+            onDownload = { lang ->
+                requestNotificationIfNeeded()
+                languageManagerViewModel.download(lang)
+            },
+            onRetry = { lang ->
+                requestNotificationIfNeeded()
+                languageManagerViewModel.retry(lang)
+            },
             onCancel = languageManagerViewModel::cancel,
             onDelete = languageManagerViewModel::delete,
         )

@@ -198,6 +198,7 @@ class PresetViewModelTest {
         override fun downloadPack(language: Language) = Unit
         override fun retryPack(language: Language) = Unit
         override fun cancelDownload(language: Language) = Unit
+        override fun cancelAllDownloads() = Unit
         override fun deletePack(language: Language) = Unit
         override fun isPackReady(language: Language): Boolean = language in installed
         override fun isPairReady(userLanguage: Language, localLanguage: Language): Boolean =

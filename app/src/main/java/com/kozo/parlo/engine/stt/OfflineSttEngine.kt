@@ -118,7 +118,7 @@ class SherpaOfflineSttEngine(
                 var cleaned = sanitizeTranscript(primaryRaw.text)
 
                 if (cleaned.isBlank() && language == Language.ENGLISH && accentBoostEnabled) {
-                    val whisperDir = packManager.artifactDirectory(ModelRegistry.sttWhisperBase)
+                    val whisperDir = packManager.artifactDirectory(ModelRegistry.sttWhisperBaseEncoder)
                     if (whisperDir.exists() && findOnnxFiles(whisperDir).isNotEmpty()) {
                         val fallbackRecognizer = getOrCreateRecognizer(language, SttEngineKind.WHISPER_BASE_INT8)
                         val fallbackRaw = decodeWithRecognizer(fallbackRecognizer, speechSamples)
@@ -241,7 +241,7 @@ class SherpaOfflineSttEngine(
     }
 
     private fun buildSenseVoiceConfig(language: Language, threads: Int): OfflineRecognizerConfig {
-        val modelDir = packManager.artifactDirectory(ModelRegistry.sttSenseVoiceInt8)
+        val modelDir = packManager.artifactDirectory(ModelRegistry.sttSenseVoiceModel)
         val onnxFiles = findOnnxFiles(modelDir)
         val modelFile = onnxFiles.firstOrNull { it.name.contains("int8", ignoreCase = true) }
             ?: onnxFiles.firstOrNull()
@@ -269,7 +269,7 @@ class SherpaOfflineSttEngine(
     }
 
     private fun buildWhisperConfig(language: Language, threads: Int): OfflineRecognizerConfig {
-        val modelDir = packManager.artifactDirectory(ModelRegistry.sttWhisperBase)
+        val modelDir = packManager.artifactDirectory(ModelRegistry.sttWhisperBaseEncoder)
         val onnxFiles = findOnnxFiles(modelDir)
         val encoder = onnxFiles.firstOrNull {
             it.name.contains("encoder", ignoreCase = true) && it.name.contains("int8", ignoreCase = true)

@@ -45,13 +45,13 @@ data class LanguagePackSpec(
     val ttsLanguageTag: String,
     val ttsSpeakerId: Int = 0,
     val vadArtifact: ModelArtifactSpec,
-    val sttArtifact: ModelArtifactSpec,
+    val sttArtifacts: List<ModelArtifactSpec>,
     val translationArtifacts: List<ModelArtifactSpec>,
-    val ttsArtifact: ModelArtifactSpec,
+    val ttsArtifacts: List<ModelArtifactSpec>,
     val notes: String = "",
 ) {
     val allArtifacts: List<ModelArtifactSpec>
-        get() = listOf(vadArtifact, sttArtifact) + translationArtifacts + listOf(ttsArtifact)
+        get() = listOf(vadArtifact) + sttArtifacts + translationArtifacts + ttsArtifacts
 
     val totalDownloadBytes: Long
         get() = allArtifacts.sumOf { it.expectedSizeBytes }

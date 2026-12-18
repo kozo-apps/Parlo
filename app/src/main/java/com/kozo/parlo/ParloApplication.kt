@@ -29,6 +29,7 @@ class AppContainer(application: Application) {
     val packManager: LanguagePackManager = DefaultLanguagePackManager(
         modelsRootDir = modelsRootDir,
         artifactStore = RoomInstalledArtifactStore(database.installedArtifactDao()),
+        serviceTrigger = { com.kozo.parlo.data.packs.PackDownloadForegroundService.start(application) },
     )
 
     val audioCaptureSource: AudioCaptureSource = AndroidAudioCaptureSource()

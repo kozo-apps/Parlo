@@ -167,7 +167,7 @@ private fun StorageSummaryCard(
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
                 Text(
-                    text = "Offline storage used: ${formatStorageSize(totalInstalledBytes)} · Shared NLLB-200 & ASR models download once.",
+                    text = "Offline storage used: ${formatStorageSize(totalInstalledBytes)} · Downloads continue in the background while you use other apps.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                 )

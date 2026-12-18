@@ -304,6 +304,7 @@ class TalkViewModelTest {
         override fun downloadPack(language: Language) { installed.add(language); _statuses.value = buildMap() }
         override fun retryPack(language: Language) = downloadPack(language)
         override fun cancelDownload(language: Language) = Unit
+        override fun cancelAllDownloads() = Unit
         override fun deletePack(language: Language) { installed.remove(language); _statuses.value = buildMap() }
         override fun isPackReady(language: Language): Boolean = language in installed
         override fun isPairReady(userLanguage: Language, localLanguage: Language): Boolean =

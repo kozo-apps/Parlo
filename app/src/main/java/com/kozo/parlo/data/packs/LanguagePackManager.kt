@@ -2,11 +2,13 @@ package com.kozo.parlo.data.packs
 
 import com.kozo.parlo.data.local.InstalledArtifactDao
 import com.kozo.parlo.data.local.InstalledArtifactEntity
+import com.kozo.parlo.domain.model.ArchiveFormat
 import com.kozo.parlo.domain.model.ComponentInstallStatus
 import com.kozo.parlo.domain.model.Language
 import com.kozo.parlo.domain.model.LanguagePackSpec
 import com.kozo.parlo.domain.model.LanguagePackStatus
 import com.kozo.parlo.domain.model.ModelArtifactSpec
+import com.kozo.parlo.domain.model.ModelComponentType
 import com.kozo.parlo.domain.model.PackDownloadStage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -19,16 +21,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+
+data class DownloadResult(
+    val totalBytes: Long,
+    val sha256: String? = null,
+)
 
 interface ArtifactDownloader {
     @Throws(IOException::class)
@@ -36,13 +46,19 @@ interface ArtifactDownloader {
         url: String,
         destinationFile: File,
         onProgress: (bytesRead: Long, contentLength: Long) -> Unit,
-    )
+    ): DownloadResult
 }
 
+/**
+ * Streaming HTTP downloader with Range-resume support and inline SHA-256 hashing so
+ * large models never need an extra full-file disk read during verification and transient
+ * network drops resume instead of starting over from 0%.
+ */
 class OkHttpArtifactDownloader(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build(),
@@ -51,38 +67,72 @@ class OkHttpArtifactDownloader(
         url: String,
         destinationFile: File,
         onProgress: (bytesRead: Long, contentLength: Long) -> Unit,
-    ) = withContext(Dispatchers.IO) {
-        val request = Request.Builder().url(url).build()
-        val call = client.newCall(request)
+    ): DownloadResult = withContext(Dispatchers.IO) {
+        destinationFile.parentFile?.mkdirs()
+        val existingBytes = if (destinationFile.exists() && destinationFile.isFile) {
+            destinationFile.length()
+        } else {
+            0L
+        }
+
+        val requestBuilder = Request.Builder().url(url)
+        if (existingBytes > 0L) {
+            requestBuilder.header("Range", "bytes=$existingBytes-")
+        }
+        val call = client.newCall(requestBuilder.build())
         try {
             call.execute().use { response ->
+                // HTTP 416 Range Not Satisfiable -> existing partial file may already be complete or mismatched; restart cleanly
+                if (response.code == 416 && existingBytes > 0L) {
+                    destinationFile.delete()
+                    return@withContext download(url, destinationFile, onProgress)
+                }
                 if (!response.isSuccessful) {
                     throw IOException("Download failed (HTTP ${response.code}) for $url")
                 }
                 val body = response.body ?: throw IOException("Empty response body for $url")
-                val contentLength = body.contentLength()
-                destinationFile.parentFile?.mkdirs()
-                val buffer = ByteArray(64 * 1024)
-                var totalRead = 0L
+
+                val isResumed = response.code == 206 && existingBytes > 0L
+                val startOffset = if (isResumed) existingBytes else 0L
+                val remainingLength = body.contentLength()
+                val totalLength = if (remainingLength > 0L) startOffset + remainingLength else -1L
+
+                // Only compute inline SHA-256 on full fresh streams; resumed files skip double-pass unless expectedSha256 is set
+                val digest = if (!isResumed) MessageDigest.getInstance("SHA-256") else null
+                val buffer = ByteArray(128 * 1024)
+                var totalRead = startOffset
+                var lastProgressEmitMs = 0L
+
                 body.byteStream().use { input ->
-                    FileOutputStream(destinationFile).use { output ->
+                    BufferedOutputStream(FileOutputStream(destinationFile, isResumed), 128 * 1024).use { output ->
                         while (true) {
                             ensureActive()
                             val read = input.read(buffer)
                             if (read <= 0) break
                             output.write(buffer, 0, read)
+                            digest?.update(buffer, 0, read)
                             totalRead += read
-                            onProgress(totalRead, contentLength)
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressEmitMs >= 120L || (totalLength > 0L && totalRead >= totalLength)) {
+                                lastProgressEmitMs = now
+                                onProgress(totalRead, totalLength)
+                            }
                         }
+                        output.flush()
                     }
                 }
+                onProgress(totalRead, if (totalLength > 0L) totalLength else totalRead)
+
+                val sha256Hex = digest?.digest()?.joinToString("") { "%02x".format(it) }
+                DownloadResult(totalBytes = totalRead, sha256 = sha256Hex)
             }
         } catch (c: CancellationException) {
             call.cancel()
             destinationFile.delete()
             throw c
         } catch (e: Exception) {
-            destinationFile.delete()
+            // Keep partial .part file on transient IO failure so Retry can resume via HTTP Range
             throw e
         }
     }
@@ -102,6 +152,14 @@ class RoomInstalledArtifactStore(
     override suspend fun deleteById(artifactId: String) = dao.deleteById(artifactId)
 }
 
+/**
+ * Bridge invoked when pack downloads start/stop so Android can promote the process
+ * to a Foreground Service (allowing users to swipe up and use other apps while waiting).
+ */
+fun interface BackgroundDownloadServiceTrigger {
+    fun onDownloadStarted(language: Language)
+}
+
 interface LanguagePackManager {
     val packStatuses: StateFlow<Map<Language, LanguagePackStatus>>
     val totalInstalledBytes: StateFlow<Long>
@@ -110,6 +168,7 @@ interface LanguagePackManager {
     fun downloadPack(language: Language)
     fun retryPack(language: Language)
     fun cancelDownload(language: Language)
+    fun cancelAllDownloads()
     fun deletePack(language: Language)
 
     fun isPackReady(language: Language): Boolean
@@ -123,6 +182,7 @@ class DefaultLanguagePackManager(
     private val artifactStore: InstalledArtifactStore,
     private val downloader: ArtifactDownloader = OkHttpArtifactDownloader(),
     private val verifier: ArtifactVerifierAndExtractor = DefaultArtifactVerifierAndExtractor(),
+    private val serviceTrigger: BackgroundDownloadServiceTrigger? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
 ) : LanguagePackManager {
@@ -144,6 +204,9 @@ class DefaultLanguagePackManager(
 
     override fun artifactDirectory(spec: ModelArtifactSpec): File =
         File(modelsRootDir, spec.targetSubdir)
+
+    private fun tempFileFor(artifact: ModelArtifactSpec): File =
+        File(File(modelsRootDir, ".tmp"), "${artifact.id}.part")
 
     override fun refreshInstalledPacks() {
         scope.launch(ioDispatcher) {
@@ -169,6 +232,20 @@ class DefaultLanguagePackManager(
         if (current?.isBusy == true) return
 
         val spec = ModelRegistry.specFor(language)
+
+        // Immediately promote to busy state and start Foreground Service so swiping up never freezes downloads
+        updatePackStatus(language) { status ->
+            status.copy(
+                stage = PackDownloadStage.DOWNLOADING,
+                progress = 0f,
+                downloadedBytes = 0L,
+                totalBytes = spec.totalDownloadBytes,
+                activeComponentLabel = "Starting ${language.englishName} pack…",
+                errorMessage = null,
+            )
+        }
+        serviceTrigger?.onDownloadStarted(language)
+
         val job = scope.launch(ioDispatcher) {
             val artifactsToInstall = spec.allArtifacts
             val alreadyInstalledIds = installedArtifacts.value.keys
@@ -203,10 +280,7 @@ class DefaultLanguagePackManager(
                             return@withLock
                         }
 
-                        val tempFile = File(
-                            File(modelsRootDir, ".tmp"),
-                            "${artifact.id}_${System.nanoTime()}.part",
-                        )
+                        val tempFile = tempFileFor(artifact)
 
                         updatePackStatus(language) { status ->
                             status.copy(
@@ -216,11 +290,11 @@ class DefaultLanguagePackManager(
                             )
                         }
 
-                        downloader.download(artifact.url, tempFile) { read, contentLength ->
+                        val downloadResult = downloader.download(artifact.url, tempFile) { read, contentLength ->
                             val effectiveTotal = if (contentLength > 0L) contentLength else artifact.expectedSizeBytes
                             val clampedRead = read.coerceAtMost(effectiveTotal)
                             val overallRead = completedPendingBytes + clampedRead
-                            val progress = (overallRead.toFloat() / totalPendingBytes.toFloat()).coerceIn(0f, 0.98f)
+                            val progress = (overallRead.toFloat() / totalPendingBytes.toFloat()).coerceIn(0f, 0.99f)
                             updatePackStatus(language) { status ->
                                 status.copy(
                                     stage = PackDownloadStage.DOWNLOADING,
@@ -233,25 +307,45 @@ class DefaultLanguagePackManager(
                         }
 
                         ensureActive()
+                        val isArchive = artifact.archiveFormat == ArchiveFormat.TAR_BZ2
                         updatePackStatus(language) { status ->
                             status.copy(
-                                stage = PackDownloadStage.VERIFYING,
-                                activeComponentLabel = "Verifying ${artifact.displayName}",
+                                stage = if (isArchive) PackDownloadStage.EXTRACTING else PackDownloadStage.VERIFYING,
+                                activeComponentLabel = if (isArchive) {
+                                    "Extracting ${artifact.displayName} (0%)"
+                                } else {
+                                    "Installing ${artifact.displayName}"
+                                },
                             )
                         }
 
                         val targetDir = artifactDirectory(artifact)
                         val verified = try {
-                            if (artifact.archiveFormat == com.kozo.parlo.domain.model.ArchiveFormat.TAR_BZ2) {
-                                updatePackStatus(language) { status ->
-                                    status.copy(
-                                        stage = PackDownloadStage.EXTRACTING,
-                                        activeComponentLabel = "Extracting ${artifact.displayName}",
-                                    )
-                                }
-                            }
-                            verifier.verifyAndInstall(tempFile, artifact, targetDir)
-                        } catch (e: Exception) {
+                            verifier.verifyAndInstall(
+                                downloadedFile = tempFile,
+                                spec = artifact,
+                                targetDir = targetDir,
+                                precomputedSha256 = downloadResult.sha256,
+                                isCancelled = { !isActive },
+                                onProgress = { processed, total ->
+                                    if (isArchive && total > 0L) {
+                                        val extractPct = ((processed * 100L) / total).toInt().coerceIn(0, 100)
+                                        val overallFraction = (completedPendingBytes.toFloat() + artifact.expectedSizeBytes.toFloat() * (extractPct / 100f)) / totalPendingBytes.toFloat()
+                                        updatePackStatus(language) { status ->
+                                            status.copy(
+                                                stage = PackDownloadStage.EXTRACTING,
+                                                progress = overallFraction.coerceIn(0f, 0.99f),
+                                                activeComponentLabel = "Extracting ${artifact.displayName} ($extractPct%)",
+                                            )
+                                        }
+                                    }
+                                },
+                            )
+                        } catch (c: CancellationException) {
+                            tempFile.delete()
+                            throw c
+                        } catch (e: ArchiveIntegrityException) {
+                            // Corrupted or truncated file — delete so Retry downloads fresh
                             tempFile.delete()
                             throw e
                         }
@@ -271,7 +365,7 @@ class DefaultLanguagePackManager(
                 }
 
                 recomputeAllPackStatuses()
-            } catch (e: CancellationException) {
+            } catch (_: CancellationException) {
                 updatePackStatus(language) { status ->
                     status.copy(
                         stage = PackDownloadStage.CANCELLED,
@@ -321,6 +415,11 @@ class DefaultLanguagePackManager(
         }
     }
 
+    override fun cancelAllDownloads() {
+        val activeLanguages = synchronized(activeJobs) { activeJobs.keys.toList() }
+        activeLanguages.forEach { cancelDownload(it) }
+    }
+
     override fun deletePack(language: Language) {
         cancelDownload(language)
         scope.launch(ioDispatcher) {
@@ -335,8 +434,9 @@ class DefaultLanguagePackManager(
 
             for (artifact in targetSpec.allArtifacts) {
                 if (artifact.id !in stillReferencedArtifactIds) {
+                    tempFileFor(artifact).delete()
                     val dir = artifactDirectory(artifact)
-                    if (artifact.archiveFormat == com.kozo.parlo.domain.model.ArchiveFormat.RAW_FILE) {
+                    if (artifact.archiveFormat == ArchiveFormat.RAW_FILE) {
                         File(dir, artifact.fileName ?: artifact.id).delete()
                         if (dir.listFiles().isNullOrEmpty()) {
                             dir.deleteRecursively()
@@ -433,27 +533,27 @@ class DefaultLanguagePackManager(
         spec: LanguagePackSpec,
         installed: Map<String, InstalledArtifactEntity>,
     ): List<ComponentInstallStatus> {
-        val sttInstalled = spec.sttArtifact.id in installed && spec.vadArtifact.id in installed
+        val sttInstalled = spec.vadArtifact.id in installed && spec.sttArtifacts.all { it.id in installed }
         val mtInstalled = spec.translationArtifacts.all { it.id in installed }
-        val ttsInstalled = spec.ttsArtifact.id in installed
+        val ttsInstalled = spec.ttsArtifacts.all { it.id in installed }
         return listOf(
             ComponentInstallStatus(
-                type = spec.sttArtifact.type,
-                name = spec.sttArtifact.displayName,
+                type = ModelComponentType.STT,
+                name = spec.sttArtifacts.lastOrNull()?.displayName ?: "Offline STT",
                 isInstalled = sttInstalled,
-                sizeBytes = spec.sttArtifact.expectedSizeBytes + spec.vadArtifact.expectedSizeBytes,
+                sizeBytes = spec.vadArtifact.expectedSizeBytes + spec.sttArtifacts.sumOf { it.expectedSizeBytes },
             ),
             ComponentInstallStatus(
-                type = com.kozo.parlo.domain.model.ModelComponentType.TRANSLATION,
+                type = ModelComponentType.TRANSLATION,
                 name = "NLLB-200 Bidirectional MT",
                 isInstalled = mtInstalled,
                 sizeBytes = spec.translationArtifacts.sumOf { it.expectedSizeBytes },
             ),
             ComponentInstallStatus(
-                type = spec.ttsArtifact.type,
-                name = spec.ttsArtifact.displayName,
+                type = ModelComponentType.TTS,
+                name = spec.ttsArtifacts.lastOrNull()?.displayName ?: "Offline TTS",
                 isInstalled = ttsInstalled,
-                sizeBytes = spec.ttsArtifact.expectedSizeBytes,
+                sizeBytes = spec.ttsArtifacts.sumOf { it.expectedSizeBytes },
             ),
         )
     }

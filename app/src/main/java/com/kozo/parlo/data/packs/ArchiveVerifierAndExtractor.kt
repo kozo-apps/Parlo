@@ -2,13 +2,17 @@ package com.kozo.parlo.data.packs
 
 import com.kozo.parlo.domain.model.ArchiveFormat
 import com.kozo.parlo.domain.model.ModelArtifactSpec
+import kotlinx.coroutines.CancellationException
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 
 data class VerifiedArtifactResult(
@@ -25,6 +29,9 @@ interface ArtifactVerifierAndExtractor {
         downloadedFile: File,
         spec: ModelArtifactSpec,
         targetDir: File,
+        precomputedSha256: String? = null,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (processedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): VerifiedArtifactResult
 
     fun hasValidInstalledFiles(spec: ModelArtifactSpec, targetDir: File): Boolean
@@ -36,7 +43,11 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
         downloadedFile: File,
         spec: ModelArtifactSpec,
         targetDir: File,
+        precomputedSha256: String?,
+        isCancelled: () -> Boolean,
+        onProgress: (processedBytes: Long, totalBytes: Long) -> Unit,
     ): VerifiedArtifactResult {
+        if (isCancelled()) throw CancellationException("Cancelled before verification")
         if (!downloadedFile.exists() || !downloadedFile.isFile) {
             throw ArchiveIntegrityException("Downloaded file is missing for ${spec.displayName}.")
         }
@@ -47,8 +58,13 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
             )
         }
 
-        val actualSha256 = computeSha256(downloadedFile)
         val expectedHash = spec.expectedSha256
+        val actualSha256 = when {
+            !precomputedSha256.isNullOrBlank() -> precomputedSha256
+            !expectedHash.isNullOrBlank() -> computeSha256(downloadedFile, isCancelled)
+            else -> "size:$fileSize"
+        }
+
         if (!expectedHash.isNullOrBlank() && !expectedHash.equals(actualSha256, ignoreCase = true)) {
             throw ArchiveIntegrityException(
                 "Checksum mismatch for ${spec.displayName}. Expected $expectedHash, got $actualSha256.",
@@ -56,8 +72,15 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
         }
 
         return when (spec.archiveFormat) {
-            ArchiveFormat.RAW_FILE -> installRawFile(downloadedFile, spec, targetDir, actualSha256)
-            ArchiveFormat.TAR_BZ2 -> extractTarBz2(downloadedFile, spec, targetDir, actualSha256)
+            ArchiveFormat.RAW_FILE -> installRawFile(downloadedFile, spec, targetDir, actualSha256, onProgress)
+            ArchiveFormat.TAR_BZ2 -> extractTarBz2(
+                downloadedFile = downloadedFile,
+                spec = spec,
+                targetDir = targetDir,
+                sha256 = actualSha256,
+                isCancelled = isCancelled,
+                onProgress = onProgress,
+            )
         }
     }
 
@@ -83,6 +106,7 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
         spec: ModelArtifactSpec,
         targetDir: File,
         sha256: String,
+        onProgress: (Long, Long) -> Unit,
     ): VerifiedArtifactResult {
         if (!targetDir.exists() && !targetDir.mkdirs()) {
             throw IOException("Failed to create model directory: ${targetDir.absolutePath}")
@@ -108,9 +132,11 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
                 throw ArchiveIntegrityException("Invalid JSON payload for ${spec.displayName}.")
             }
         }
+        val size = destFile.length()
+        onProgress(size, size.coerceAtLeast(1L))
         return VerifiedArtifactResult(
             installedDirOrFile = destFile,
-            totalInstalledBytes = destFile.length(),
+            totalInstalledBytes = size,
             sha256 = sha256,
         )
     }
@@ -120,9 +146,12 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
         spec: ModelArtifactSpec,
         targetDir: File,
         sha256: String,
+        isCancelled: () -> Boolean,
+        onProgress: (processedBytes: Long, totalBytes: Long) -> Unit,
     ): VerifiedArtifactResult {
         verifyBzip2Header(downloadedFile, spec.displayName)
 
+        val totalArchiveBytes = downloadedFile.length().coerceAtLeast(1L)
         val stagingDir = File(targetDir.parentFile ?: targetDir, "${targetDir.name}_staging_${System.nanoTime()}")
         if (stagingDir.exists()) {
             stagingDir.deleteRecursively()
@@ -133,15 +162,27 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
 
         var extractedBytes = 0L
         var extractedFileCount = 0
+        var lastReportedBytes = -1L
+        val reportThresholdBytes = (totalArchiveBytes / 100L).coerceAtLeast(64 * 1024L)
+
         try {
             val canonicalStaging = stagingDir.canonicalPath
             FileInputStream(downloadedFile).use { fis ->
-                BufferedInputStream(fis).use { bis ->
-                    BZip2CompressorInputStream(bis).use { bzis ->
-                        TarArchiveInputStream(bzis).use { tais ->
-                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                val countingInput = CountingInputStream(fis)
+                BufferedInputStream(countingInput, INPUT_BUFFER_BYTES).use { bis ->
+                    // decompressConcatenated = true handles multi-stream pbzip2/lbzip2 archives cleanly
+                    BZip2CompressorInputStream(bis, true).use { bzis ->
+                        TarArchiveInputStream(bzis, TAR_BUFFER_BYTES).use { tais ->
+                            val buffer = ByteArray(COPY_BUFFER_BYTES)
                             var entry = tais.nextEntry
                             while (entry != null) {
+                                if (isCancelled()) {
+                                    throw CancellationException("Extraction cancelled by user")
+                                }
+                                if (entry.isSymbolicLink || entry.isLink) {
+                                    entry = tais.nextEntry
+                                    continue
+                                }
                                 val outFile = File(stagingDir, entry.name)
                                 val canonicalOut = outFile.canonicalPath
                                 if (!canonicalOut.startsWith(canonicalStaging + File.separator) &&
@@ -153,12 +194,24 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
                                     outFile.mkdirs()
                                 } else {
                                     outFile.parentFile?.mkdirs()
-                                    FileOutputStream(outFile).use { fos ->
+                                    BufferedOutputStream(FileOutputStream(outFile), OUTPUT_BUFFER_BYTES).use { bos ->
                                         while (true) {
+                                            if (isCancelled()) {
+                                                throw CancellationException("Extraction cancelled by user")
+                                            }
                                             val read = tais.read(buffer)
                                             if (read <= 0) break
-                                            fos.write(buffer, 0, read)
+                                            bos.write(buffer, 0, read)
                                             extractedBytes += read
+
+                                            val compressedRead = countingInput.bytesRead
+                                            if (compressedRead - lastReportedBytes >= reportThresholdBytes) {
+                                                lastReportedBytes = compressedRead
+                                                onProgress(
+                                                    compressedRead.coerceAtMost(totalArchiveBytes),
+                                                    totalArchiveBytes,
+                                                )
+                                            }
                                         }
                                     }
                                     extractedFileCount++
@@ -169,6 +222,8 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
                     }
                 }
             }
+
+            onProgress(totalArchiveBytes, totalArchiveBytes)
 
             if (extractedFileCount == 0 || !hasValidInstalledFiles(spec, stagingDir)) {
                 throw ArchiveIntegrityException(
@@ -190,6 +245,9 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
                 totalInstalledBytes = extractedBytes,
                 sha256 = sha256,
             )
+        } catch (c: CancellationException) {
+            stagingDir.deleteRecursively()
+            throw c
         } catch (e: ArchiveIntegrityException) {
             stagingDir.deleteRecursively()
             throw e
@@ -207,16 +265,42 @@ class DefaultArtifactVerifierAndExtractor : ArtifactVerifierAndExtractor {
         }
     }
 
-    private fun computeSha256(file: File): String {
+    private fun computeSha256(file: File, isCancelled: () -> Boolean): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(64 * 1024)
+        val buffer = ByteArray(128 * 1024)
         FileInputStream(file).use { fis ->
             while (true) {
+                if (isCancelled()) throw CancellationException("Verification cancelled")
                 val read = fis.read(buffer)
                 if (read <= 0) break
                 digest.update(buffer, 0, read)
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+        @Volatile
+        var bytesRead: Long = 0L
+            private set
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b != -1) bytesRead++
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) bytesRead += n
+            return n
+        }
+    }
+
+    companion object {
+        private const val INPUT_BUFFER_BYTES = 256 * 1024
+        private const val OUTPUT_BUFFER_BYTES = 128 * 1024
+        private const val COPY_BUFFER_BYTES = 64 * 1024
+        private const val TAR_BUFFER_BYTES = 32 * 1024
     }
 }
